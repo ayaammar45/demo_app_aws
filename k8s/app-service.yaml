@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: microservices-service
+  namespace: microservices
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "80"
+    prometheus.io/path: "/metrics"
+spec:
+  type: ClusterIP
+  ports:
+  - port: 80
+    targetPort: 5000
+    name: http
+  selector:
+    app: microservices

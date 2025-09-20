@@ -1,0 +1,149 @@
+name: Deploy to EKS
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Microservices-main/**'
+      - 'k8s/**'
+      - '.github/workflows/deploy-to-eks.yml'
+
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        default: 'production'
+        type: choice
+        options:
+          - production
+      image_tag:
+        description: 'Image tag to deploy (default: commit SHA)'
+        required: false
+        type: string
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: microservices-app
+  CLUSTER_NAME: microservices-cluster
+
+jobs:
+  deploy:
+    name: Deploy to EKS
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.event.inputs.environment || 'production' }}
+
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v2
+
+    - name: Get AWS Account ID
+      id: account
+      run: |
+        ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+        echo "account_id=$ACCOUNT_ID" >> $GITHUB_OUTPUT
+        echo "ECR Registry: $ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+
+    - name: Build and Push Docker Image
+      id: build-image
+      run: |
+        # Set image tag from input or use commit SHA
+        IMAGE_TAG=${{ github.event.inputs.image_tag || github.sha }}
+        echo "Building image with tag: $IMAGE_TAG"
+
+        # Build the Docker image
+        docker build -t $ECR_REPOSITORY:$IMAGE_TAG Microservices-main/
+
+        # Tag for ECR
+        ECR_REGISTRY=${{ steps.account.outputs.account_id }}.dkr.ecr.$AWS_REGION.amazonaws.com
+        docker tag $ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+        docker tag $ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:latest
+
+        # Push to ECR
+        docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+        docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+
+        # Output image URI
+        echo "image_uri=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+        echo "Image pushed: $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+    - name: Setup kubectl
+      uses: azure/setup-kubectl@v3
+      with:
+        version: 'v1.28.0'
+
+    - name: Update kubeconfig
+      run: |
+        aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME
+        kubectl config current-context
+
+    - name: Update Kubernetes manifests
+      run: |
+        # Replace ACCOUNT_ID placeholder with actual account ID
+        ACCOUNT_ID=${{ steps.account.outputs.account_id }}
+        IMAGE_TAG=${{ github.event.inputs.image_tag || github.sha }}
+        ECR_REGISTRY=$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com
+
+        # Update the deployment manifest
+        sed -i "s|ACCOUNT_ID\.dkr\.ecr\.us-east-1\.amazonaws\.com/microservices-app:latest|$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG|g" k8s/app-deployment.yaml
+
+        echo "Updated image in deployment to: $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+    - name: Deploy to Kubernetes
+      run: |
+        echo "Deploying to EKS cluster: $CLUSTER_NAME"
+
+        # Apply namespaces first
+        kubectl apply -f k8s/namespaces.yaml
+
+        # Apply application manifests
+        kubectl apply -f k8s/app-deployment.yaml
+        kubectl apply -f k8s/app-service.yaml
+        kubectl apply -f k8s/app-ingress.yaml
+        kubectl apply -f k8s/hpa.yaml
+
+        # Apply monitoring manifests
+        kubectl apply -f k8s/prometheus-config.yaml
+        kubectl apply -f k8s/prometheus-deployment.yaml
+        kubectl apply -f k8s/prometheus-service.yaml
+        kubectl apply -f k8s/grafana-deployment.yaml
+        kubectl apply -f k8s/grafana-service.yaml
+        kubectl apply -f k8s/monitoring-ingress.yaml
+
+    - name: Verify Deployment
+      run: |
+        echo "Checking deployment status..."
+        kubectl rollout status deployment/microservices-app -n microservices --timeout=300s
+
+        echo "Getting pods status..."
+        kubectl get pods -n microservices
+
+        echo "Getting services..."
+        kubectl get svc -n microservices
+
+        echo "Getting ingress..."
+        kubectl get ingress -n microservices
+
+        # Get ALB URL if available
+        ALB_URL=$(kubectl get ingress microservices-ingress -n microservices -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || echo "ALB not ready yet")
+        echo "Application URL: http://$ALB_URL"
+
+    - name: Deployment Summary
+      run: |
+        echo "Environment: ${{ github.event.inputs.environment || 'production' }}"
+        echo "Image: ${{ steps.build-image.outputs.image_uri }}"
+        echo "Cluster: $CLUSTER_NAME"
+        echo "Region: $AWS_REGION"
